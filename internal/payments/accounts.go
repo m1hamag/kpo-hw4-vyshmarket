@@ -2,13 +2,16 @@ package payments
 
 import (
 	"encoding/binary"
+	"encoding/json"
 	"math"
 
 	bolt "go.etcd.io/bbolt"
 	"vyshmarket/internal/api"
+	"vyshmarket/internal/bus"
 )
 
 var accounts = []byte("accounts")
+var inbox = []byte("inbox")
 
 type Service struct{ DB *bolt.DB }
 
@@ -51,4 +54,28 @@ func (s Service) deposit(user string, amount int64) (int64, error) {
 		return save(b, user, total)
 	})
 	return total, err
+}
+func (s Service) Pay(data []byte) error {
+	var req bus.Request
+	if err := json.Unmarshal(data, &req); err != nil {
+		return err
+	}
+	return s.DB.Update(func(tx *bolt.Tx) error {
+		seen := tx.Bucket(inbox)
+		if seen.Get([]byte(req.ID)) != nil {
+			return nil
+		}
+		if err := seen.Put([]byte(req.ID), data); err != nil {
+			return err
+		}
+		b := tx.Bucket(accounts)
+		n, err := balance(b, req.User)
+		paid := err == nil && req.Amount > 0 && n >= req.Amount
+		if paid {
+			if err := save(b, req.User, n-req.Amount); err != nil {
+				return err
+			}
+		}
+		return bus.Enqueue(tx, req.ID, bus.Result{ID: req.ID, Paid: paid})
+	})
 }
